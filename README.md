@@ -228,7 +228,7 @@ npm --prefix server run test:spa      # SPA 切换后气泡 / 大纲 / 编辑器
 
 ## CI / 手动打包
 
-仓库带两个 GitHub Actions 工作流，都在 `ubuntu-latest` + Node 22 上跑：
+仓库带三个 GitHub Actions 工作流，都在 `ubuntu-latest` + Node 22 上跑：
 
 - `.github/workflows/ci.yml`：推送到 `main`、任意 PR、手动触发时执行「三处 `npm ci` → `npm run build`（tsc + vite）→ 服务端 `tsc --noEmit` → 启动服务端跑 `smoke` 协议冒烟」，并上传 `client/dist` 作为 artifact。浏览器端的 `test:*` 脚本依赖 Windows + Edge 且写死了 5173 端口，不进 CI。
 - `.github/workflows/release.yml`：只在 Actions 页面手动触发，构建后把「`client/dist` + `server/src` + `server/scripts` + 服务端 `package*.json` / `tsconfig.json`」打成 `agent-doc-<sha>.tar.gz`，作为 artifact 保留 30 天。可填 `api_url` / `ws_url` 把后端地址在构建期注入前端；留空则前端按当前页面 host 推 `:1234`。
@@ -244,6 +244,28 @@ PORT=1234 npm start
 ```
 
 `client/dist` 交给任意静态服务器即可；前后端不同源时，用 `api_url` / `ws_url` 重新打包，并在网关把 `/api` 与 WebSocket 反代到后端。
+
+## 部署到 GitHub Pages
+
+仓库带 `.github/workflows/pages.yml`：推送到 `main`（或手动触发）就构建 `client/dist` 并发布到 Pages。
+
+> **首次启用要手动改一次来源**：Settings → Pages → Build and deployment → Source 选 **GitHub Actions**。
+> 若保持「Deploy from a branch / `main` / root」，GitHub 会发布仓库根目录，用 Jekyll 把 `README.md` 渲染成首页——访问到的就是 README，而不是应用。
+
+工作流要点：
+
+- 用 `actions/configure-pages` 输出的 `base_path` 作为 Vite 的 `--base`：项目站点挂在 `/<repo>/` 子路径下，`base` 对不上会让 JS / CSS 全部 404；
+- 构建后把 `index.html` 复制成 `404.html`，这样直接访问 `/<repo>/manage` 这类前端路由不会停在 404 页；
+- 发布产物只有前端静态文件，地址形如 `https://<user>.github.io/<repo>/`，不包含 Node 后端。
+
+后端还没部署时页面能打开，但登录、文档列表与协同会连不上：前端默认连「当前主机 `:1234`」，而 Pages 上没有这个服务。等后端就绪后，在 **Settings → Secrets and variables → Actions → Variables** 添加：
+
+| 变量 | 示例 | 说明 |
+| --- | --- | --- |
+| `VITE_API_URL` | `https://api.example.com` | REST API 前缀，结尾不要带斜杠 |
+| `VITE_WS_URL` | `wss://api.example.com` | WebSocket 前缀；Pages 是 HTTPS，必须用 `wss://` |
+
+保存后重新运行「部署到 GitHub Pages」，或在 `main` 上再推一次提交即可生效。服务端已返回 `access-control-allow-origin: *`，前后端跨源不需要额外改代码。
 
 ## 注意事项
 
