@@ -285,6 +285,8 @@ button {
   position: relative;
   flex: 1;
   min-width: 0;
+  /* 内容列由 .canvas 自己滚动：这里必须允许收缩，否则长文把 .main 撑高后被外层裁掉 */
+  min-height: 0;
   display: flex;
   flex-direction: column;
   /* 大纲浮层锚点：卡片贴在内容列左侧，收起按钮与卡片收起按钮同位 */

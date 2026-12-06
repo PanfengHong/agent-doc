@@ -1,0 +1,99 @@
+name: 打包部署产物
+
+# 手动触发：不直接发布，只把「前端静态文件 + 服务端运行所需文件」打成 tar.gz，
+# 由你下载后自行上传到服务器，避免仓库里长期放一套用不上的部署脚本。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 要构建的分支 / 标签 / 提交，留空则用触发时选中的分支
+        required: false
+        default: ''
+      api_url:
+        description: 前端调用的 HTTP API 地址，如 https://api.example.com；留空则用同主机 :1234
+        required: false
+        default: ''
+      ws_url:
+        description: 前端连接的 WebSocket 地址，如 wss://api.example.com；留空则用同主机 :1234
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22'
+
+jobs:
+  package:
+    name: 构建并打包
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            client/package-lock.json
+            server/package-lock.json
+
+      - name: 安装依赖
+        run: |
+          npm ci
+          npm --prefix client ci
+          npm --prefix server ci
+
+      - name: 构建前端
+        # 后端地址是构建期注入的：VITE_API_URL / VITE_WS_URL 为空时前端回落到「同主机 :1234」
+        env:
+          VITE_API_URL: ${{ inputs.api_url }}
+          VITE_WS_URL: ${{ inputs.ws_url }}
+        run: npm run build
+
+      - name: 服务端类型检查
+        working-directory: server
+        run: npx tsc --noEmit -p tsconfig.json
+
+      - name: 计算版本号
+        id: meta
+        run: echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: 组装产物
+        run: |
+          set -euo pipefail
+          short_sha="${{ steps.meta.outputs.short }}"
+          mkdir -p bundle/client bundle/server
+          cp -r client/dist bundle/client/dist
+          cp -r server/src server/scripts bundle/server/
+          cp server/package.json server/package-lock.json server/tsconfig.json bundle/server/
+          # server/package.json 里有 "agent-doc": "file:.."，带上根 package.json 才能 npm ci
+          cp package.json bundle/package.json
+          tar -czf "agent-doc-${short_sha}.tar.gz" -C bundle .
+          ls -lh "agent-doc-${short_sha}.tar.gz"
+          {
+            echo "### 产物 agent-doc-${short_sha}.tar.gz"
+            echo
+            echo "解压后："
+            echo '```bash'
+            echo 'cd server && npm ci'
+            echo 'PORT=1234 npm start   # 启动 API + WebSocket'
+            echo '```'
+            echo
+            echo '`client/dist` 交给任意静态服务器；若前后端不同源，构建时需给出 `api_url` / `ws_url`，并在网关把 `/api`、WebSocket 反代到后端。'
+            echo '`server/data/` 是运行期数据目录，不随产物分发，首次启动自动创建。'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-doc-${{ steps.meta.outputs.short }}
+          path: agent-doc-*.tar.gz
+          retention-days: 30

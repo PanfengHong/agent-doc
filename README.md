@@ -226,6 +226,25 @@ npm --prefix server run test:spa      # SPA 切换后气泡 / 大纲 / 编辑器
 
 如果脚本中途崩溃，临时文档可能残留在 `server/data/` 中；确认无人使用后删除对应 `.bin` 文件即可（建议先停掉服务端）。
 
+## CI / 手动打包
+
+仓库带两个 GitHub Actions 工作流，都在 `ubuntu-latest` + Node 22 上跑：
+
+- `.github/workflows/ci.yml`：推送到 `main`、任意 PR、手动触发时执行「三处 `npm ci` → `npm run build`（tsc + vite）→ 服务端 `tsc --noEmit` → 启动服务端跑 `smoke` 协议冒烟」，并上传 `client/dist` 作为 artifact。浏览器端的 `test:*` 脚本依赖 Windows + Edge 且写死了 5173 端口，不进 CI。
+- `.github/workflows/release.yml`：只在 Actions 页面手动触发，构建后把「`client/dist` + `server/src` + `server/scripts` + 服务端 `package*.json` / `tsconfig.json`」打成 `agent-doc-<sha>.tar.gz`，作为 artifact 保留 30 天。可填 `api_url` / `ws_url` 把后端地址在构建期注入前端；留空则前端按当前页面 host 推 `:1234`。
+
+下载产物后的启动方式（`server/data/` 不随产物分发，首次启动自动创建）：
+
+```bash
+mkdir -p agent-doc
+tar -xzf agent-doc-<sha>.tar.gz -C agent-doc
+cd agent-doc/server
+npm ci
+PORT=1234 npm start
+```
+
+`client/dist` 交给任意静态服务器即可；前后端不同源时，用 `api_url` / `ws_url` 重新打包，并在网关把 `/api` 与 WebSocket 反代到后端。
+
 ## 注意事项
 
 - **不要启用 React StrictMode**：`client/src/main.tsx` 刻意不使用它。StrictMode 双执行 effect 会让两个 ProseMirror `EditorView` 绑定同一个 `Y.Doc`，症状是输入内容出现两遍。

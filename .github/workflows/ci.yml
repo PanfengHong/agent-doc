@@ -1,0 +1,85 @@
+name: CI
+
+# 每次推送到 main 与所有 PR 都跑：安装 → 构建（含 tsc）→ 服务端类型检查 → 协议冒烟
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支连续提交时取消上一次，省钱也省等待
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22'
+
+jobs:
+  build:
+    name: 构建 / 类型 / 冒烟
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            client/package-lock.json
+            server/package-lock.json
+
+      - name: 安装依赖
+        run: |
+          npm ci
+          npm --prefix client ci
+          npm --prefix server ci
+
+      - name: 构建前端
+        # 脚本本身是 tsc --noEmit && vite build
+        run: npm run build
+
+      - name: 服务端类型检查
+        working-directory: server
+        run: npx tsc --noEmit -p tsconfig.json
+
+      - name: 协同协议冒烟测试
+        # smoke 只依赖服务端：起进程 → 等 1234 可访问 → 两个裸客户端互发 update
+        working-directory: server
+        run: |
+          set -euo pipefail
+          npx tsx src/index.ts > /tmp/collab-server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:1234/ > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          node scripts/smoke.js
+
+      - name: 上传服务端日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-log
+          path: /tmp/collab-server.log
+          if-no-files-found: ignore
+
+      - name: 上传前端产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-dist
+          path: client/dist
+          retention-days: 7
