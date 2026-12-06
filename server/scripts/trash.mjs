@@ -371,22 +371,57 @@ async function uiTests() {
       (await page.eval(`window.__navMarker ?? 'gone'`)) === 'alive',
     )
 
-    // ---- 3. 已删文档：接口恢复 / 彻底删除（管理页不再有回收站侧栏）
-    await sleep(300)
-    const restored = await apiRestore(victimId)
-    check('接口恢复已删文档成功', restored.status === 200, `status=${restored.status}`)
+    // ---- 3. 回收站入口：列表 / 恢复 / 彻底删除都能在界面上完成
+    await page.eval(`document.querySelector('[data-role="manage-link"]').click()`)
+    await page.waitFor(`!!document.querySelector('.mgr')`)
+    await page.eval(`document.querySelector('[data-role="trash-entry"]').click()`)
+    const trashOpen = await page.waitFor(
+      `document.querySelector('.mgr-heading h1')?.textContent === '回收站' && !!${cardQuery(victimId)}`,
+      8000,
+    )
+    check('管理页能进入回收站', trashOpen)
+    check('删除的文档出现在回收站', Boolean(await page.eval(`!!${cardQuery(victimId)}`)))
     check(
-      '恢复后回到我的空间',
+      '回收站里没有「新建」入口',
+      !(await page.eval(`!!document.querySelector('[data-role="mgr-create-trigger"]')`)),
+    )
+
+    // 恢复：卡片消失，文档回到我的空间
+    await page.eval(`${cardQuery(victimId)}.querySelector('[data-role="trash-restore"]').click()`)
+    const restoredGone = await page.waitFor(`!${cardQuery(victimId)}`, 8000)
+    check('界面恢复后回收站卡片消失', restoredGone)
+    check(
+      '界面恢复后回到我的空间',
       (await listDocs()).some((d) => d.id === victimId && d.deletedAt === null),
     )
 
-    const purged = await apiDelete(victimId, true)
-    check('离线文档彻底删除成功', purged.status === 200, `status=${purged.status}`)
+    // 彻底删除：回到我的空间再删一次，从回收站点「彻底删除」并确认
+    await page.eval(`document.querySelector('[data-role="trash-back"]').click()`)
+    await page.waitFor(`!!${cardQuery(victimId)}`, 8000)
+    const trashedAgain = await apiDelete(victimId, false, '演示用户')
+    check('再次移入回收站成功', trashedAgain.status === 200, `status=${trashedAgain.status}`)
+    await page.eval(`document.querySelector('[data-role="trash-entry"]').click()`)
+    await page.waitFor(`!!${cardQuery(victimId)}`, 8000)
+    await page.eval(`${cardQuery(victimId)}.querySelector('[data-role="trash-purge"]').click()`)
+    await page.waitFor(`!!document.querySelector('.dialog')`)
+    const purgeTitle = await page.eval(`document.querySelector('.dialog-title')?.textContent`)
+    check('彻底删除有二次确认', purgeTitle === '彻底删除？', purgeTitle)
+    await page.eval(`document.querySelector('[data-role="confirm"]').click()`)
+    const purgedGone = await page.waitFor(`!${cardQuery(victimId)}`, 8000)
+    check('界面彻底删除后卡片消失', purgedGone)
     check('彻底删除后快照文件已移除', !existsSync(snapshotPath(victimId)))
     check(
       '彻底删除后不在任何列表',
       !(await listDocs()).some((d) => d.id === victimId),
     )
+
+    // 回到我的空间，再打开保留文档，继续验「别人删掉你正开着的文档」
+    await page.eval(`document.querySelector('[data-role="trash-back"]').click()`)
+    await page.waitFor(`!!${cardQuery(keeperId)}`, 8000)
+    await page.eval(
+      `${cardQuery(keeperId)}.querySelector('.mgr-card-open, .mgr-row-name').click()`,
+    )
+    await page.waitFor(`!!document.querySelector('.doc-prose')`, 8000)
 
     // ---- 4. 别人删掉你正开着的文档：横幅提示 + 就地恢复
     check('横幅初始不显示', !(await page.eval(`!!document.querySelector('.trash-banner')`)))

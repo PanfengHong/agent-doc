@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'r
 import type { User } from '../auth'
 import {
   DEFAULT_DOC_TITLE,
+  purgeDoc,
+  restoreDoc,
   trashDoc,
   type DocListItem,
 } from '../doclist'
@@ -13,6 +15,7 @@ import {
   folderPath,
   listFolders,
   listManagedDocs,
+  listTrashedDocs,
   moveDoc,
   renameDoc,
   renameFolder,
@@ -124,6 +127,21 @@ function TrashIcon() {
     <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
       <path
         d="M2.8 4.3h10.4M6.2 4.3V2.9h3.6v1.4M4.2 4.3l.6 8.3a.9.9 0 0 0 .9.8h4.6a.9.9 0 0 0 .9-.8l.6-8.3"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.1"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+function RestoreIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        d="M3.4 6.2A5.2 5.2 0 1 1 2.9 9.6M3.4 6.2V2.9M3.4 6.2h3.3"
         fill="none"
         stroke="currentColor"
         strokeWidth="1.1"
@@ -276,6 +294,11 @@ export function DocManager({
   const [moving, setMoving] = useState<DocListItem | null>(null)
   const [moveTarget, setMoveTarget] = useState('root')
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null)
+  // 回收站：和「我的空间」共用一套卡片 / 列表，只是数据源与操作不同
+  const [scope, setScope] = useState<'active' | 'trash'>('active')
+  const [pendingPurge, setPendingPurge] = useState<DocListItem | null>(null)
+  // 删除 / 恢复 / 彻底删除之后的一次性提示，带「查看回收站」入口
+  const [notice, setNotice] = useState<string | null>(null)
   // 拖拽排序：dragId 是被拖的文档，dropHint 表示落点在那篇的左侧/上方或右侧/下方
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropHint, setDropHint] = useState<{ id: string; after: boolean } | null>(null)
@@ -285,7 +308,7 @@ export function DocManager({
     try {
       const [folderList, docList] = await Promise.all([
         listFolders(),
-        listManagedDocs(folderId),
+        scope === 'trash' ? listTrashedDocs() : listManagedDocs(folderId),
       ])
       setFolders(folderList)
       setDocs(docList)
@@ -300,9 +323,9 @@ export function DocManager({
   useEffect(() => {
     setLoading(true)
     void load()
-    // folderId 变化时才需要重新拉取；load 内部只依赖当前 folderId
+    // folderId / scope 变化时才需要重新拉取；load 内部只依赖这两个值
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [folderId])
+  }, [folderId, scope])
 
   useEffect(() => {
     if (!createOpen) return
@@ -335,8 +358,22 @@ export function DocManager({
       d.id.toLowerCase().includes(keyword),
   )
 
-  // 搜索过滤时顺序的含义不明确，干脆关掉拖拽
-  const canDrag = !keyword
+  // 搜索过滤时顺序的含义不明确，干脆关掉拖拽；回收站也不支持排序
+  const canDrag = !keyword && scope === 'active'
+
+  const enterTrash = () => {
+    setScope('trash')
+    setQuery('')
+    setNotice(null)
+    setError(null)
+  }
+
+  const leaveTrash = () => {
+    setScope('active')
+    setQuery('')
+    setNotice(null)
+    setError(null)
+  }
 
   const beginDrag = (e: ReactDragEvent<HTMLDivElement>, id: string) => {
     if (!canDrag) {
@@ -467,11 +504,45 @@ export function DocManager({
       } else {
         await trashDoc(pendingDelete.id, user.displayName)
       }
+      const wasDoc = pendingDelete.kind === 'doc'
       setPendingDelete(null)
+      // 文档是软删除：明确告诉用户去哪找回来
+      if (wasDoc) setNotice(`「${pendingDelete.name}」已移入回收站`)
       await load()
     } catch (e) {
       const message = e instanceof Error ? e.message : '操作失败'
       setError(message === 'not-empty' ? '文件夹不为空，请先移走里面的内容' : message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const submitRestore = async (doc: DocListItem) => {
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      await restoreDoc(doc.id)
+      setNotice(`「${docTitle(doc.title)}」已恢复到我的空间`)
+      await load()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '恢复失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const submitPurge = async () => {
+    if (!pendingPurge || busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      await purgeDoc(pendingPurge.id)
+      setNotice(`「${docTitle(pendingPurge.title)}」已彻底删除`)
+      setPendingPurge(null)
+      await load()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '彻底删除失败')
     } finally {
       setBusy(false)
     }
@@ -556,15 +627,25 @@ export function DocManager({
         onLogout={onLogout}
         onUserUpdate={onUserUpdate}
         breadcrumb={
-          <>
-            <button type="button" onClick={() => onFolderChange(null)}>我的空间</button>
-            {path.map((folder) => (
-              <span key={folder.id} className="app-crumb-part">
+          scope === 'trash' ? (
+            <>
+              <button type="button" onClick={leaveTrash}>我的空间</button>
+              <span className="app-crumb-part">
                 <span className="crumb-sep">/</span>
-                <button type="button" onClick={() => onFolderChange(folder.id)}>{folder.name}</button>
+                <span className="crumb-current">回收站</span>
               </span>
-            ))}
-          </>
+            </>
+          ) : (
+            <>
+              <button type="button" onClick={() => onFolderChange(null)}>我的空间</button>
+              {path.map((folder) => (
+                <span key={folder.id} className="app-crumb-part">
+                  <span className="crumb-sep">/</span>
+                  <button type="button" onClick={() => onFolderChange(folder.id)}>{folder.name}</button>
+                </span>
+              ))}
+            </>
+          )
         }
         actions={
           <div className="mgr-actions">
@@ -580,64 +661,66 @@ export function DocManager({
                 aria-label="搜索文档"
               />
             </div>
-            <div className="mgr-create" ref={createRef}>
-              <button
-                className="btn btn-primary"
-                type="button"
-                aria-label="新建"
-                aria-haspopup="menu"
-                aria-expanded={createOpen}
-                data-role="mgr-create-trigger"
-                onClick={() => setCreateOpen((v) => !v)}
-              >
-                ＋ 新建
-              </button>
-              {createOpen && (
-                <div className="new-doc-menu mgr-create-menu" role="menu">
-                  <div className="new-doc-caption">新建到当前位置</div>
-                  {DOC_TYPES.map((info) => (
+            {scope === 'active' && (
+              <div className="mgr-create" ref={createRef}>
+                <button
+                  className="btn btn-primary"
+                  type="button"
+                  aria-label="新建"
+                  aria-haspopup="menu"
+                  aria-expanded={createOpen}
+                  data-role="mgr-create-trigger"
+                  onClick={() => setCreateOpen((v) => !v)}
+                >
+                  ＋ 新建
+                </button>
+                {createOpen && (
+                  <div className="new-doc-menu mgr-create-menu" role="menu">
+                    <div className="new-doc-caption">新建到当前位置</div>
+                    {DOC_TYPES.map((info) => (
+                      <button
+                        key={info.type}
+                        type="button"
+                        className="new-doc-item"
+                        role="menuitem"
+                        data-doc-type={info.type}
+                        onClick={() => {
+                          setCreateOpen(false)
+                          onCreateDoc(info.type, folderId)
+                        }}
+                      >
+                        <span className="new-doc-icon" style={{ color: info.color }}>
+                          <DocTypeIcon type={info.type} size={16} />
+                        </span>
+                        <span className="new-doc-text">
+                          <span className="new-doc-label">{info.label}</span>
+                          <span className="new-doc-desc">{info.desc}</span>
+                        </span>
+                      </button>
+                    ))}
+                    <div className="new-doc-divider" role="separator" />
                     <button
-                      key={info.type}
                       type="button"
                       className="new-doc-item"
                       role="menuitem"
-                      data-doc-type={info.type}
+                      data-role="mgr-create-folder"
                       onClick={() => {
                         setCreateOpen(false)
-                        onCreateDoc(info.type, folderId)
+                        openName({ kind: 'create-folder' })
                       }}
                     >
-                      <span className="new-doc-icon" style={{ color: info.color }}>
-                        <DocTypeIcon type={info.type} size={16} />
+                      <span className="new-doc-icon is-folder">
+                        <FolderIcon size={16} />
                       </span>
                       <span className="new-doc-text">
-                        <span className="new-doc-label">{info.label}</span>
-                        <span className="new-doc-desc">{info.desc}</span>
+                        <span className="new-doc-label">文件夹</span>
+                        <span className="new-doc-desc">把文档整理到新文件夹</span>
                       </span>
                     </button>
-                  ))}
-                  <div className="new-doc-divider" role="separator" />
-                  <button
-                    type="button"
-                    className="new-doc-item"
-                    role="menuitem"
-                    data-role="mgr-create-folder"
-                    onClick={() => {
-                      setCreateOpen(false)
-                      openName({ kind: 'create-folder' })
-                    }}
-                  >
-                    <span className="new-doc-icon is-folder">
-                      <FolderIcon size={16} />
-                    </span>
-                    <span className="new-doc-text">
-                      <span className="new-doc-label">文件夹</span>
-                      <span className="new-doc-desc">把文档整理到新文件夹</span>
-                    </span>
-                  </button>
-                </div>
-              )}
-            </div>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="mgr-view-toggle" role="group" aria-label="视图切换">
               <button
                 type="button"
@@ -665,15 +748,51 @@ export function DocManager({
       <div className="mgr-body">
         <div className="mgr-heading">
           <div>
-            <h1>{path.length ? path[path.length - 1].name : '我的空间'}</h1>
+            <h1>{scope === 'trash' ? '回收站' : path.length ? path[path.length - 1].name : '我的空间'}</h1>
             <p>
-              {childFolders.length} 个文件夹 · {docs.length} 篇文档
+              {scope === 'trash'
+                ? `${docs.length} 篇文档 · 恢复后回到原来的文件夹`
+                : `${childFolders.length} 个文件夹 · ${docs.length} 篇文档`}
               {view === 'grid' ? ' · 卡片视图' : ' · 列表视图'}
             </p>
           </div>
+          {scope === 'trash' ? (
+            <button
+              type="button"
+              className="mgr-trash-entry"
+              data-role="trash-back"
+              onClick={leaveTrash}
+            >
+              ← 返回我的空间
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="mgr-trash-entry"
+              data-role="trash-entry"
+              onClick={enterTrash}
+            >
+              <TrashIcon />
+              回收站
+            </button>
+          )}
         </div>
 
-        {error && !nameAction && !moving && !pendingDelete && (
+        {notice && (
+          <div className="mgr-banner is-info">
+            <span>{notice}</span>
+            <span className="mgr-banner-actions">
+              {scope === 'active' && (
+                <button type="button" className="is-link" onClick={enterTrash}>
+                  查看回收站
+                </button>
+              )}
+              <button type="button" onClick={() => setNotice(null)}>关闭</button>
+            </span>
+          </div>
+        )}
+
+        {error && !nameAction && !moving && !pendingDelete && !pendingPurge && (
           <div className="mgr-banner">
             <span>{error}</span>
             <button type="button" onClick={() => setError(null)}>关闭</button>
@@ -682,6 +801,129 @@ export function DocManager({
 
         {loading ? (
           <div className="mgr-empty">正在加载…</div>
+        ) : scope === 'trash' ? (
+          <>
+            <section className="mgr-section">
+              <h2 className="mgr-section-title">已删除的文档 <span>{visibleDocs.length}</span></h2>
+              {visibleDocs.length === 0 ? (
+                <div className="mgr-empty">
+                  {keyword ? '没有匹配的文档' : '回收站是空的，删除的文档会先放到这里，直到你彻底删除。'}
+                </div>
+              ) : view === 'grid' ? (
+                <div className="mgr-grid" data-view="grid">
+                  {visibleDocs.map((doc) => {
+                    const info = docTypeInfo(doc.docType)
+                    return (
+                      <div
+                        key={doc.id}
+                        className="mgr-card is-trash"
+                        data-doc-id={doc.id}
+                        data-doc-type={doc.docType}
+                        data-doc-title={docTitle(doc.title)}
+                      >
+                        <button className="mgr-card-open" type="button" onClick={() => onOpenDoc(doc.id)}>
+                          <span className="mgr-card-icon" style={{ color: info.color, background: `${info.color}18` }}>
+                            <DocTypeIcon type={doc.docType} size={20} />
+                          </span>
+                          <span className="mgr-card-main">
+                            <strong title={docTitle(doc.title)}>{docTitle(doc.title)}</strong>
+                            <small>
+                              {info.label} · 删除于 {doc.deletedAt ? formatShort(doc.deletedAt) : '—'}
+                            </small>
+                          </span>
+                        </button>
+                        <div className="mgr-card-actions is-static">
+                          <button
+                            className="mgr-mini-btn"
+                            type="button"
+                            title="恢复"
+                            aria-label={`恢复 ${docTitle(doc.title)}`}
+                            data-role="trash-restore"
+                            disabled={busy}
+                            onClick={() => void submitRestore(doc)}
+                          >
+                            <RestoreIcon />
+                          </button>
+                          <button
+                            className="mgr-mini-btn is-danger"
+                            type="button"
+                            title="彻底删除"
+                            aria-label={`彻底删除 ${docTitle(doc.title)}`}
+                            data-role="trash-purge"
+                            disabled={busy}
+                            onClick={() => {
+                              setError(null)
+                              setPendingPurge(doc)
+                            }}
+                          >
+                            <TrashIcon />
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="mgr-list" data-view="list">
+                  <div className="mgr-list-head">
+                    <span>名称</span><span>类型</span><span>删除时间</span><span>操作</span>
+                  </div>
+                  {visibleDocs.map((doc) => {
+                    const info = docTypeInfo(doc.docType)
+                    return (
+                      <div
+                        key={doc.id}
+                        className="mgr-row"
+                        data-doc-id={doc.id}
+                        data-doc-type={doc.docType}
+                        data-doc-title={docTitle(doc.title)}
+                      >
+                        <button className="mgr-row-name" type="button" onClick={() => onOpenDoc(doc.id)}>
+                          <span className="mgr-row-icon" style={{ color: info.color }}>
+                            <DocTypeIcon type={doc.docType} />
+                          </span>
+                          <span title={docTitle(doc.title)}>{docTitle(doc.title)}</span>
+                        </button>
+                        <span className="mgr-row-type">{info.label}</span>
+                        <span className="mgr-row-time">
+                          {doc.deletedAt ? formatShort(doc.deletedAt) : '—'}
+                        </span>
+                        <span className="mgr-row-actions">
+                          <div className="mgr-card-actions is-static">
+                            <button
+                              className="mgr-mini-btn"
+                              type="button"
+                              title="恢复"
+                              aria-label={`恢复 ${docTitle(doc.title)}`}
+                              data-role="trash-restore"
+                              disabled={busy}
+                              onClick={() => void submitRestore(doc)}
+                            >
+                              <RestoreIcon />
+                            </button>
+                            <button
+                              className="mgr-mini-btn is-danger"
+                              type="button"
+                              title="彻底删除"
+                              aria-label={`彻底删除 ${docTitle(doc.title)}`}
+                              data-role="trash-purge"
+                              disabled={busy}
+                              onClick={() => {
+                                setError(null)
+                                setPendingPurge(doc)
+                              }}
+                            >
+                              <TrashIcon />
+                            </button>
+                          </div>
+                        </span>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
+          </>
         ) : (
           <>
             {childFolders.length > 0 && (
@@ -851,6 +1093,24 @@ export function DocManager({
         onConfirm={() => void submitDelete()}
         onCancel={() => {
           if (!busy) { setPendingDelete(null); setError(null) }
+        }}
+      />
+
+      <ConfirmDialog
+        open={pendingPurge !== null}
+        title="彻底删除？"
+        description={
+          pendingPurge === null ? null : (
+            <>「{docTitle(pendingPurge.title)}」将被永久删除，快照一并销毁，无法恢复。</>
+          )
+        }
+        confirmText="彻底删除"
+        danger
+        error={error}
+        busy={busy}
+        onConfirm={() => void submitPurge()}
+        onCancel={() => {
+          if (!busy) { setPendingPurge(null); setError(null) }
         }}
       />
     </div>

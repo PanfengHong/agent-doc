@@ -84,6 +84,11 @@ export function listManagedDocs(folderId: string | null) {
   return authRequest<DocListItem[]>(`/api/docs?folder=${folderId ?? 'root'}`)
 }
 
+/** 回收站：全局列表（不按文件夹），服务端按登录用户过滤并只返回已软删除的文档 */
+export function listTrashedDocs() {
+  return authRequest<DocListItem[]>('/api/docs?trash=1')
+}
+
 /** 保存当前文件夹里文档的拖拽顺序（整份序列覆盖） */
 export function reorderDocs(folderId: string | null, ids: string[]) {
   return authRequest<{ ok: boolean; ids: string[] }>('/api/docs/reorder', {
